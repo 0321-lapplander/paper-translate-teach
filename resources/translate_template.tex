@@ -1,0 +1,102 @@
+\documentclass[UTF8, a4paper, zihao=5]{ctexart}
+
+\usepackage{geometry}
+\geometry{left=2.4cm, right=2.4cm, top=2.4cm, bottom=2.4cm}
+\usepackage{setspace}
+\setstretch{1.22}
+
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\graphicspath{{../../figures/{{PAPER_STEM}}_figures/}}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{colortbl}
+\usepackage[table]{xcolor}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\usepackage{xurl}
+\usepackage[colorlinks=true, linkcolor=blue!60!black, citecolor=blue!60!black, urlcolor=blue!60!black]{hyperref}
+
+\IfFontExistsTF{Times New Roman}{%
+  \setmainfont{Times New Roman}%
+}{%
+  \IfFontExistsTF{TeX Gyre Termes}{%
+    \setmainfont{TeX Gyre Termes}%
+  }{}%
+}
+
+\definecolor{cumegray}{HTML}{E6E6E6}
+\definecolor{cumecyan}{HTML}{CBE9F8}
+\definecolor{finetunelight}{HTML}{EBF7FD}
+\definecolor{algborder}{HTML}{333333}
+\definecolor{algbg}{HTML}{FAFAFA}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{gray} {{TITLE_ZH}}（中文全译本）}
+\fancyhead[R]{\small\color{gray} {{VENUE_OR_ARXIV}}}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\captionsetup{font=small, labelfont=bf, justification=centering}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{11pt}{4pt}
+\titlespacing*{\subsubsection}{0pt}{8pt}{3pt}
+
+\DeclareMathOperator*{\argmax}{argmax}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE\bfseries {{TITLE_ZH}}\par}
+    \vspace{4pt}
+    {\normalsize\color{gray} {{TITLE_EN}}\par}
+    \vspace{10pt}
+    {\large {{AUTHORS}}\par}
+    \vspace{3pt}
+    {\normalsize {{AFFILIATION}}\par}
+    \vspace{3pt}
+    {\small\color{gray} 原文发表信息：{{VENUE_OR_ARXIV}}\par}
+\end{center}
+
+\vspace{6pt}
+
+\begin{center}
+    {\bfseries 摘要}
+\end{center}
+\begin{quote}
+\small
+{{ABSTRACT_ZH}}
+\end{quote}
+
+% ---------------------------------------------------------------------
+% 正文部分：严格逐段完整翻译，图表与算法穿插于相近原处
+% ---------------------------------------------------------------------
+
+{{BODY_SECTIONS}}
+
+\FloatBarrier
+\section*{参考文献}
+\begin{small}
+\begin{list}{}{\leftmargin=1.8em \itemindent=-1.8em \itemsep=2pt \parsep=0pt}
+{{REFERENCES}}
+\end{list}
+\end{small}
+
+% 若有附录则取消注释并保留完整翻译
+% \clearpage
+% \appendix
+% \renewcommand{\thesection}{\Alph{section}}
+% \section{附录}
+% {{APPENDIX_SECTIONS}}
+
+\end{document}

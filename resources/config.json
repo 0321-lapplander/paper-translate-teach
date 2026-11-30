@@ -1,0 +1,43 @@
+{
+  "tools": {
+    "python": "auto",
+    "xelatex": "auto"
+  },
+  "directories": {
+    "paper": "paper",
+    "figures": "figures",
+    "translate": "translate",
+    "teach": "teach"
+  },
+  "latex": {
+    "subfolder": "latex",
+    "keep_flat": true
+  },
+  "registry_file": ".agents/paper_registry.json",
+  "rename": {
+    "enabled": true,
+    "rename_completed": false,
+    "max_filename_length": 120,
+    "replace_colon_with": " - "
+  },
+  "figures": {
+    "dpi": 300,
+    "subfolder_suffix": "_figures",
+    "cache_optional_when_done": true
+  },
+  "categorize": {
+    "max_categories": 8,
+    "apply_to": [
+      "paper",
+      "translate",
+      "teach"
+    ],
+    "keep_figures_flat": true
+  },
+  "stages": [
+    "rename",
+    "extract_figures",
+    "translate",
+    "teach"
+  ]
+}

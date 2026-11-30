@@ -1,0 +1,123 @@
+\documentclass[UTF8, a4paper, zihao=5]{ctexart}
+
+\usepackage{geometry}
+\geometry{left=2.3cm, right=2.3cm, top=2.4cm, bottom=2.4cm}
+\usepackage{setspace}
+\setstretch{1.28}
+
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\graphicspath{{../../figures/{{PAPER_STEM}}_figures/}}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage[table]{xcolor}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\tcbuselibrary{skins, breakable}
+\usepackage{xurl}
+\usepackage[colorlinks=true, linkcolor=blue!60!black, citecolor=blue!60!black, urlcolor=blue!60!black]{hyperref}
+
+\IfFontExistsTF{Times New Roman}{%
+  \setmainfont{Times New Roman}%
+}{%
+  \IfFontExistsTF{TeX Gyre Termes}{%
+    \setmainfont{TeX Gyre Termes}%
+  }{}%
+}
+
+\definecolor{analogybg}{HTML}{FFF8EB}
+\definecolor{analogyborder}{HTML}{E69F00}
+\definecolor{keybg}{HTML}{EEF6FC}
+\definecolor{keyborder}{HTML}{2B6CB0}
+\definecolor{deepbg}{HTML}{F4F1FA}
+\definecolor{deepborder}{HTML}{6B46C1}
+\definecolor{writingbg}{HTML}{EFFAF3}
+\definecolor{writingborder}{HTML}{2F855A}
+
+\newtcolorbox{analogybox}[1][生活类比与直觉理解]{
+  enhanced, breakable, colback=analogybg, colframe=analogyborder,
+  boxrule=0.6pt, leftrule=3pt, arc=2pt,
+  fonttitle=\bfseries\small, title={#1}, coltitle=black,
+  attach boxed title to top left={yshift=-2mm, xshift=4mm},
+  boxed title style={colback=analogyborder!25, colframe=analogyborder, boxrule=0.5pt},
+  top=8pt, bottom=6pt, left=8pt, right=8pt
+}
+
+\newtcolorbox{keypointbox}[1][本段核心要点与逻辑定位]{
+  enhanced, breakable, colback=keybg, colframe=keyborder,
+  boxrule=0.6pt, leftrule=3pt, arc=2pt,
+  fonttitle=\bfseries\small, title={#1}, coltitle=white,
+  attach boxed title to top left={yshift=-2mm, xshift=4mm},
+  boxed title style={colback=keyborder, colframe=keyborder, boxrule=0.5pt},
+  top=8pt, bottom=6pt, left=8pt, right=8pt
+}
+
+\newtcolorbox{deepdivebox}[1][研一深挖：数学与工程细节]{
+  enhanced, breakable, colback=deepbg, colframe=deepborder,
+  boxrule=0.6pt, leftrule=3pt, arc=2pt,
+  fonttitle=\bfseries\small, title={#1}, coltitle=white,
+  attach boxed title to top left={yshift=-2mm, xshift=4mm},
+  boxed title style={colback=deepborder, colframe=deepborder, boxrule=0.5pt},
+  top=8pt, bottom=6pt, left=8pt, right=8pt
+}
+
+\newtcolorbox{writingbox}[1][科研方法与顶会写作借鉴]{
+  enhanced, breakable, colback=writingbg, colframe=writingborder,
+  boxrule=0.6pt, leftrule=3pt, arc=2pt,
+  fonttitle=\bfseries\small, title={#1}, coltitle=white,
+  attach boxed title to top left={yshift=-2mm, xshift=4mm},
+  boxed title style={colback=writingborder, colframe=writingborder, boxrule=0.5pt},
+  top=8pt, bottom=6pt, left=8pt, right=8pt
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{gray} 《{{SHORT_TITLE}}》研一深度精读与逐段解析讲义}
+\fancyhead[R]{\small\color{gray} {{DOMAIN_TOPIC}}}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\captionsetup{font=small, labelfont=bf, justification=centering}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+
+\DeclareMathOperator*{\argmax}{argmax}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE\bfseries 《{{SHORT_TITLE}}》研一深度精读与逐段解析讲义\par}
+    \vspace{6pt}
+    {\normalsize\color{gray} 精读对象：\textit{{{TITLE_EN}}}（{{VENUE_OR_ARXIV}}）\par}
+    \vspace{6pt}
+    {\small 原文作者：{{AUTHORS}}（{{AFFILIATION}}）\par}
+    \vspace{2pt}
+    {\small 适用读者：{{READER_AUDIENCE}}\par}
+\end{center}
+\vspace{4pt}
+\hrule
+\vspace{8pt}
+
+\tableofcontents
+\vspace{8pt}
+\hrule
+\clearpage
+
+% 建议结构：
+% \section{精读前导：30 秒看懂全文与前置知识速补}
+% \section{摘要与第 1 章（引言）逐段精解}
+% \section{第 2 章（相关工作）逐段解析}
+% \section{第 3 章（核心方法）逐段逐公式深挖}
+% \section{第 4 章（实验设计、结果与讨论）逐段解析}
+% \section{附录逐段解析（如适用）}
+% \section{研一精读复盘：本文局限性与可拓展的科研方向}
+
+{{TEACH_SECTIONS}}
+
+\end{document}
