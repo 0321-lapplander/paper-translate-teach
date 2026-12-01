@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan a literature workspace incrementally, manage titles, latex/ archival, stage resets, and categorization."""
+"""Scan a literature workspace incrementally, manage candidate titles, latex/ archival, stage resets, categorization, backups, and rollback."""
 
 import argparse
 import datetime
@@ -10,11 +10,17 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pymupdf as fitz
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -29,46 +35,86 @@ BOILERPLATE_PATTERNS = [
 ]
 
 ACRONYM_MAP = {
-    "VIT": "ViT",
-    "VITS": "ViTs",
+    "AI": "AI",
+    "DNA": "DNA",
+    "RNA": "RNA",
+    "MRNA": "mRNA",
+    "CT": "CT",
+    "MRI": "MRI",
+    "COVID": "COVID",
+    "HIV": "HIV",
+    "GDP": "GDP",
+    "NLP": "NLP",
     "LLM": "LLM",
     "LLMS": "LLMs",
-    "VLM": "VLM",
-    "VLMS": "VLMs",
-    "STVG": "STVG",
-    "OVOD": "OVOD",
-    "DINO": "DINO",
-    "SAM": "SAM",
-    "SAM2": "SAM2",
-    "ROPE": "RoPE",
-    "CLIP": "CLIP",
-    "DETR": "DETR",
-    "TUBEDETR": "TubeDETR",
-    "MAE": "MAE",
-    "RGB": "RGB",
-    "IR": "IR",
     "2D": "2D",
     "3D": "3D",
-    "PEFT": "PEFT",
-    "SOTA": "SOTA",
-    "MINIMA": "MINIMA",
-    "TOME": "ToMe",
-    "PITOME": "PiToMe",
-    "AI": "AI",
+    "4D": "4D",
+    "USA": "USA",
+    "UK": "UK",
+    "EU": "EU",
+    "UN": "UN",
+    "WHO": "WHO",
+    "IEEE": "IEEE",
+    "ACM": "ACM",
+    "PDF": "PDF",
+    "HTTP": "HTTP",
+    "API": "API",
+    "SQL": "SQL",
+    "CPU": "CPU",
     "GPU": "GPU",
-    "FPS": "FPS",
-    "IOU": "IoU",
-    "MIOU": "mIoU",
-    "SCANFOCUS": "ScanFocus",
-    "CUBISTMERGE": "CubistMerge",
-    "THERMO-VL": "Thermo-VL",
-    "BRIDGE-STG": "Bridge-STG",
+    "PH": "pH",
+    "UV": "UV",
+    "IR": "IR",
 }
 
 MINOR_WORDS = {
     "a", "an", "the", "for", "of", "in", "on", "to", "with", "and",
     "or", "but", "by", "at", "from", "as", "into", "via",
 }
+
+
+class WorkspaceLock:
+    """Cross-platform advisory file lock to protect registry and file mutations across processes."""
+
+    def __init__(self, target_path: Path, timeout: float = 30.0, poll_interval: float = 0.05) -> None:
+        self.lock_path = target_path.with_name(f"{target_path.name}.lock")
+        self.timeout = timeout
+        self.poll_interval = poll_interval
+        self._fd: Optional[int] = None
+
+    def __enter__(self) -> "WorkspaceLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(self._fd, 0, os.SEEK_SET)
+                    msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    os.close(self._fd)
+                    self._fd = None
+                    raise TimeoutError(f"Timed out waiting for workspace lock: {self.lock_path}") from exc
+                time.sleep(self.poll_interval)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._fd is None:
+            return
+        try:
+            if os.name == "nt":
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+            self._fd = None
 
 
 def load_config() -> Dict[str, Any]:
@@ -84,9 +130,13 @@ def load_config() -> Dict[str, Any]:
     latex_cfg.setdefault("subfolder", "latex")
     latex_cfg.setdefault("keep_flat", True)
     cfg.setdefault("registry_file", ".agents/paper_registry.json")
+    cfg.setdefault("manifests_dir", ".agents/manifests")
+    cfg.setdefault("operation_logs_dir", ".agents/operation_logs")
+    cfg.setdefault("backups_dir", ".agents/backups")
     rename_cfg = cfg.setdefault("rename", {})
     rename_cfg.setdefault("max_filename_length", 120)
     rename_cfg.setdefault("replace_colon_with", " - ")
+    rename_cfg.setdefault("preserve_acronyms", {})
     fig_cfg = cfg.setdefault("figures", {})
     fig_cfg.setdefault("subfolder_suffix", "_figures")
     fig_cfg.setdefault("cache_optional_when_done", True)
@@ -96,6 +146,16 @@ def load_config() -> Dict[str, Any]:
     return cfg
 
 
+def get_skill_version() -> str:
+    """Read Skill version from SKILL.md frontmatter."""
+    skill_md = SKILL_DIR / "SKILL.md"
+    if not skill_md.is_file():
+        return "unknown"
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r'(?m)^\s*version:\s*"?([^"\r\n]+)"?\s*$', text)
+    return m.group(1).strip() if m else "unknown"
+
+
 def compute_sha256(file_path: Path) -> str:
     """Compute SHA-256 hex digest for a file."""
     h = hashlib.sha256()
@@ -103,6 +163,29 @@ def compute_sha256(file_path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def write_json_atomic(target_path: Path, data: Any) -> None:
+    """Persist a JSON file atomically via temporary file + fsync + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target_path.parent),
+            prefix=f".{target_path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            json.dump(data, tf, ensure_ascii=False, indent=2)
+            tf.flush()
+            os.fsync(tf.fileno())
+            tmp_path = Path(tf.name)
+        os.replace(str(tmp_path), str(target_path))
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def load_registry(registry_path: Path) -> Dict[str, Any]:
@@ -116,26 +199,8 @@ def load_registry(registry_path: Path) -> Dict[str, Any]:
 
 
 def save_registry(registry_path: Path, registry: Dict[str, Any]) -> None:
-    """Persist the paper registry JSON atomically to avoid corruption during concurrent or interrupted runs."""
-    registry_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(registry_path.parent),
-            prefix=".registry_",
-            suffix=".tmp",
-            delete=False,
-        ) as tf:
-            json.dump(registry, tf, ensure_ascii=False, indent=2)
-            tf.flush()
-            os.fsync(tf.fileno())
-            tmp_path = Path(tf.name)
-        os.replace(str(tmp_path), str(registry_path))
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    """Persist the paper registry JSON atomically."""
+    write_json_atomic(registry_path, registry)
 
 
 def is_boilerplate_line(text: str) -> bool:
@@ -146,14 +211,20 @@ def is_boilerplate_line(text: str) -> bool:
     return any(p.match(stripped) for p in BOILERPLATE_PATTERNS)
 
 
-def normalize_all_caps_title(title: str) -> str:
-    """Convert predominantly ALL-CAPS titles (e.g. ICLR style) to clean Title Case while preserving acronyms."""
+def normalize_all_caps_title(title: str, extra_acronyms: Optional[Dict[str, str]] = None) -> str:
+    """Convert predominantly ALL-CAPS titles to clean Title Case while preserving configured acronyms."""
     letters = [ch for ch in title if ch.isalpha()]
     if len(letters) < 10:
         return title
     upper_ratio = sum(1 for ch in letters if ch.isupper()) / len(letters)
     if upper_ratio < 0.85:
         return title
+
+    acronym_table = dict(ACRONYM_MAP)
+    if isinstance(extra_acronyms, dict):
+        for k, v in extra_acronyms.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                acronym_table[k.strip().upper()] = v.strip()
 
     tokens = title.split()
     out: List[str] = []
@@ -169,15 +240,15 @@ def normalize_all_caps_title(title: str) -> str:
             continue
 
         upper_core = core.upper()
-        if upper_core in ACRONYM_MAP:
-            converted = ACRONYM_MAP[upper_core]
+        if upper_core in acronym_table:
+            converted = acronym_table[upper_core]
         elif "-" in core:
             parts = core.split("-")
             conv_parts: List[str] = []
             for p_idx, part in enumerate(parts):
                 up = part.upper()
-                if up in ACRONYM_MAP:
-                    conv_parts.append(ACRONYM_MAP[up])
+                if up in acronym_table:
+                    conv_parts.append(acronym_table[up])
                 elif p_idx > 0 and part.lower() in MINOR_WORDS and not force_cap:
                     conv_parts.append(part.lower())
                 else:
@@ -220,8 +291,15 @@ def reconstruct_line_text(spans: List[Dict[str, Any]]) -> str:
     return " ".join("".join(parts).split())
 
 
-def extract_candidate_title(pdf_path: Path) -> Tuple[str, str]:
-    """Extract the most likely paper title from page 1 font hierarchy or PDF metadata."""
+def extract_candidate_title(
+    pdf_path: Path,
+    extra_acronyms: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    """Heuristically extract a candidate paper title from page 1 font hierarchy or PDF metadata.
+
+    Note: Two-column layouts, large conference/journal logos on page 1, scanned PDFs, or
+    non-English papers can cause misidentification; candidates must be verified before renaming.
+    """
     try:
         doc = fitz.open(str(pdf_path))
     except Exception:
@@ -279,14 +357,14 @@ def extract_candidate_title(pdf_path: Path) -> Tuple[str, str]:
                         break
                 title = " ".join(g["text"] for g in grouped).strip()
                 title = re.sub(r"\s*[:：]\s*", ": ", title)
-                title = normalize_all_caps_title(" ".join(title.split()))
+                title = normalize_all_caps_title(" ".join(title.split()), extra_acronyms=extra_acronyms)
                 if len(title) >= 6:
                     return title, "page1_font"
 
         meta_title = (doc.metadata or {}).get("title", "").strip()
         if meta_title and meta_title.lower() not in {"untitled", "none"} and not is_boilerplate_line(meta_title):
             meta_clean = re.sub(r"\s*[:：]\s*", ": ", " ".join(meta_title.split()))
-            return normalize_all_caps_title(meta_clean), "metadata"
+            return normalize_all_caps_title(meta_clean, extra_acronyms=extra_acronyms), "metadata"
     finally:
         doc.close()
 
@@ -347,7 +425,6 @@ def find_output_pair(
     latex_subfolder: str = "latex",
 ) -> Tuple[Path, Path]:
     """Locate .tex (preferring <base>/latex/) and .pdf (preferring <base>/[<category>/]) for output_stem."""
-    # 1. Locate .tex
     tex_candidates: List[Path] = [base_dir / latex_subfolder / f"{output_stem}.tex"]
     if preferred_category:
         tex_candidates.append(base_dir / latex_subfolder / preferred_category / f"{output_stem}.tex")
@@ -366,7 +443,6 @@ def find_output_pair(
     if tex_path is None:
         tex_path = base_dir / latex_subfolder / f"{output_stem}.tex"
 
-    # 2. Locate .pdf (skip latex/ archive unless fallback)
     pdf_candidates: List[Path] = []
     if preferred_category:
         pdf_candidates.append(base_dir / preferred_category / f"{output_stem}.pdf")
@@ -588,7 +664,9 @@ def scan_workspace(workspace: Path, cfg: Dict[str, Any], force_rename_completed:
             info["duplicate_of_completed"] = completed_by_hash[sha]
 
         if info["status"] == "new" or force_rename_completed:
-            raw_title, title_src = extract_candidate_title(pdf_path)
+            raw_title, title_src = extract_candidate_title(
+                pdf_path, extra_acronyms=cfg["rename"].get("preserve_acronyms")
+            )
             cand_stem = sanitize_title_to_stem(
                 raw_title,
                 max_len=cfg["rename"]["max_filename_length"],
@@ -642,10 +720,102 @@ def find_paper_pdf(paper_dir: Path, pdf_name: str, category: str = "") -> Option
     return None
 
 
-def rewrite_tex_graphicspath(tex_path: Path, figures_root: Path) -> bool:
-    """Update any \\graphicspath{{...figures/<subfolder>/}} inside tex_path to match its actual depth."""
+def _norm_path_key(path: Path) -> str:
+    resolved = str(path.resolve())
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def _make_unique_target(target_path: Path, claimed_keys: Set[str]) -> Path:
+    """Return a non-conflicting sibling Path avoiding disk collisions and claimed batch targets."""
+    if not target_path.exists() and _norm_path_key(target_path) not in claimed_keys:
+        return target_path
+    idx = 2
+    while True:
+        cand = target_path.with_name(f"{target_path.stem}_{idx}{target_path.suffix}")
+        if not cand.exists() and _norm_path_key(cand) not in claimed_keys:
+            return cand
+        idx += 1
+
+
+def _plan_move(
+    src: Path,
+    dst_dir: Path,
+    item_type: str,
+    claimed_keys: Set[str],
+    on_conflict: str,
+) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]]]:
+    """Plan moving src into dst_dir, detecting existing-file and intra-batch conflicts."""
+    if not src.is_file():
+        return None, None
+    desired = dst_dir / src.name
+    src_key = _norm_path_key(src)
+    desired_key = _norm_path_key(desired)
+    if src_key == desired_key:
+        claimed_keys.add(desired_key)
+        return None, None
+
+    conflict_reason = None
+    if desired_key in claimed_keys:
+        conflict_reason = "duplicate_target_in_batch"
+    elif desired.exists():
+        conflict_reason = "destination_already_exists"
+
+    if conflict_reason:
+        if on_conflict == "abort":
+            return None, {
+                "type": item_type,
+                "from": str(src),
+                "to": str(desired),
+                "reason": conflict_reason,
+            }
+        chosen = _make_unique_target(desired, claimed_keys)
+        claimed_keys.add(_norm_path_key(chosen))
+        return {"type": item_type, "from": str(src), "to": str(chosen)}, None
+
+    claimed_keys.add(desired_key)
+    return {"type": item_type, "from": str(src), "to": str(desired)}, None
+
+
+def init_operation_log(
+    workspace: Path,
+    cfg: Dict[str, Any],
+    mode: str,
+    reg_path: Path,
+    create_files: bool,
+) -> Tuple[str, Path, Path, Dict[str, Any]]:
+    """Initialize operation backup directory and rollback log structure."""
+    op_id = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{mode}_{uuid.uuid4().hex[:6]}"
+    backup_dir = workspace / cfg["backups_dir"] / op_id
+    log_path = workspace / cfg["operation_logs_dir"] / f"{op_id}.json"
+
+    reg_backup_str: Optional[str] = None
+    if create_files:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        if reg_path.is_file():
+            reg_backup = backup_dir / "paper_registry.json"
+            shutil.copy2(str(reg_path), str(reg_backup))
+            reg_backup_str = str(reg_backup)
+
+    log_data: Dict[str, Any] = {
+        "schema_version": 1,
+        "operation_id": op_id,
+        "mode": mode,
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "workspace": str(workspace),
+        "registry_path": str(reg_path),
+        "registry_existed": reg_path.is_file(),
+        "registry_backup": reg_backup_str,
+        "moves": [],
+        "rewritten_files": [],
+        "deleted_backups": [],
+    }
+    return op_id, backup_dir, log_path, log_data
+
+
+def _compute_rewritten_graphicspath_text(tex_path: Path, figures_root: Path) -> Optional[str]:
+    """Compute updated .tex contents if \\graphicspath needs depth adjustment; return None if unchanged."""
     if not tex_path.is_file():
-        return False
+        return None
     text = tex_path.read_text(encoding="utf-8")
     rel_figures = os.path.relpath(str(figures_root), str(tex_path.parent)).replace("\\", "/")
     pattern = re.compile(r"\\graphicspath\{\{(?:(?:\.\./)+|\./)?figures/([^}]+/)\}\}")
@@ -654,63 +824,207 @@ def rewrite_tex_graphicspath(tex_path: Path, figures_root: Path) -> bool:
         text,
     )
     if count > 0 and updated_text != text:
-        tex_path.write_text(updated_text, encoding="utf-8")
-        return True
-    return False
+        return updated_text
+    return None
 
 
-def move_file_to_dir(src: Path, dst_dir: Path, dry_run: bool) -> Optional[Tuple[Path, Path]]:
-    """Move src into dst_dir if src exists and is not already at the destination."""
-    if not src.is_file():
-        return None
-    dst = dst_dir / src.name
-    if src.resolve() == dst.resolve():
-        return None
-    if not dry_run:
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-    return src, dst
+def rewrite_tex_graphicspath(
+    tex_path: Path,
+    figures_root: Path,
+    backup_dir: Optional[Path] = None,
+    rewritten_log: Optional[List[Dict[str, str]]] = None,
+) -> bool:
+    """Update any \\graphicspath{{...figures/<subfolder>/}} inside tex_path to match its actual depth."""
+    updated_text = _compute_rewritten_graphicspath_text(tex_path, figures_root)
+    if updated_text is None:
+        return False
+
+    backup_str: Optional[str] = None
+    if backup_dir is not None:
+        rw_dir = backup_dir / "rewritten"
+        rw_dir.mkdir(parents=True, exist_ok=True)
+        idx = len(rewritten_log) if rewritten_log is not None else 0
+        backup_file = rw_dir / f"{idx}_{tex_path.name}"
+        shutil.copy2(str(tex_path), str(backup_file))
+        backup_str = str(backup_file)
+
+    tex_path.write_text(updated_text, encoding="utf-8")
+    if rewritten_log is not None:
+        entry: Dict[str, str] = {"path": str(tex_path)}
+        if backup_str:
+            entry["backup"] = backup_str
+        rewritten_log.append(entry)
+    return True
+
+
+def build_generation_manifest(
+    workspace: Path,
+    pdf_path: Path,
+    sha: str,
+    stem: str,
+    dirs: Dict[str, Path],
+    cfg: Dict[str, Any],
+    stages_done: Dict[str, bool],
+    skill_version: str,
+    agent: Optional[str] = None,
+    model: Optional[str] = None,
+    notes: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a provenance manifest capturing source PDF hash, Skill version, and artifact checksums."""
+    latex_sub = cfg.get("latex", {}).get("subfolder", "latex")
+    category = get_pdf_category(pdf_path, dirs["paper"])
+    fig_dir = dirs["figures"] / f"{stem}{cfg['figures']['subfolder_suffix']}"
+    t_tex, t_pdf = find_output_pair(dirs["translate"], stem, category, latex_sub)
+    te_tex, te_pdf = find_output_pair(dirs["teach"], stem, category, latex_sub)
+
+    def _artifact_info(p: Path) -> Dict[str, Any]:
+        rel = p.relative_to(workspace).as_posix() if workspace in p.resolve().parents or p.resolve() == workspace else str(p)
+        if p.is_file():
+            return {
+                "path": rel,
+                "exists": True,
+                "bytes": p.stat().st_size,
+                "sha256": compute_sha256(p),
+            }
+        return {"path": rel, "exists": False, "bytes": 0, "sha256": None}
+
+    fig_files = (
+        sorted(f.name for f in fig_dir.iterdir() if f.is_file())
+        if fig_dir.is_dir()
+        else []
+    )
+    fig_rel = fig_dir.relative_to(workspace).as_posix()
+
+    return {
+        "schema_version": 1,
+        "skill_version": skill_version,
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "generation_mode": "agent_assisted_requires_human_review",
+        "human_review_required": True,
+        "generator": {
+            "agent": agent,
+            "model": model,
+            "notes": notes,
+        },
+        "source_pdf": {
+            "filename": pdf_path.name,
+            "relative_path": pdf_path.relative_to(dirs["paper"]).as_posix(),
+            "sha256": sha,
+            "bytes": pdf_path.stat().st_size,
+        },
+        "stages": dict(stages_done),
+        "artifacts": {
+            "translate_tex": _artifact_info(t_tex),
+            "translate_pdf": _artifact_info(t_pdf),
+            "teach_tex": _artifact_info(te_tex),
+            "teach_pdf": _artifact_info(te_pdf),
+            "figures": {
+                "dir": fig_rel,
+                "cached": len(fig_files) > 0,
+                "count": len(fig_files),
+                "files": fig_files,
+            },
+        },
+    }
 
 
 def handle_tidy_latex(
+    workspace: Path,
     dirs: Dict[str, Path],
     cfg: Dict[str, Any],
-    dry_run: bool = False,
+    reg_path: Path,
+    effective_dry_run: bool,
+    on_conflict: str,
 ) -> int:
     """Move all .tex files under translate/ and teach/ into dedicated latex/ subfolders and fix \\graphicspath."""
     latex_sub = cfg.get("latex", {}).get("subfolder", "latex")
-    moves: List[Dict[str, str]] = []
-    rewritten: List[str] = []
+    planned_moves: List[Dict[str, str]] = []
+    conflicts: List[Dict[str, str]] = []
+    all_target_tex: List[Path] = []
+    claimed_keys: Set[str] = set()
 
     for area in ("translate", "teach"):
         base_dir = dirs[area]
         archive_dir = base_dir / latex_sub
-        if not dry_run:
-            archive_dir.mkdir(parents=True, exist_ok=True)
-
         tex_files = sorted([p for p in base_dir.rglob("*.tex") if p.is_file()], key=lambda p: p.as_posix().lower())
         for src_tex in tex_files:
-            dst_tex = archive_dir / src_tex.name
-            if src_tex.parent.resolve() != archive_dir.resolve():
-                if not dry_run:
-                    shutil.move(str(src_tex), str(dst_tex))
-                moves.append({"area": area, "from": str(src_tex), "to": str(dst_tex)})
-                target_tex = dst_tex
-            else:
-                target_tex = src_tex
+            if src_tex.parent.resolve() == archive_dir.resolve():
+                claimed_keys.add(_norm_path_key(src_tex))
+                all_target_tex.append(src_tex)
+                continue
+            move_entry, conflict = _plan_move(src_tex, archive_dir, area, claimed_keys, on_conflict)
+            if conflict:
+                conflicts.append(conflict)
+            elif move_entry:
+                planned_moves.append(move_entry)
+                all_target_tex.append(Path(move_entry["to"]))
 
-            if not dry_run and rewrite_tex_graphicspath(target_tex, dirs["figures"]):
-                rewritten.append(str(target_tex))
+    if conflicts:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "dry_run": effective_dry_run,
+                    "on_conflict": on_conflict,
+                    "latex_subfolder": latex_sub,
+                    "conflicts": conflicts,
+                    "error": "File conflict(s) detected; aborted without modifying files.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    if effective_dry_run:
+        planned_rewrites = [
+            str(p) for p in all_target_tex if _compute_rewritten_graphicspath_text(p, dirs["figures"]) is not None
+        ]
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "hint": "Preview only. Re-run with --execute to move files and write operation logs.",
+                    "latex_subfolder": latex_sub,
+                    "moved_count": len(planned_moves),
+                    "planned_rewrite_count": len(planned_rewrites),
+                    "moves": planned_moves,
+                    "planned_rewrites": planned_rewrites,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    _, backup_dir, log_path, log_data = init_operation_log(workspace, cfg, "tidy-latex", reg_path, create_files=True)
+    rewritten: List[str] = []
+
+    for mv in planned_moves:
+        src = Path(mv["from"])
+        dst = Path(mv["to"])
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        log_data["moves"].append(mv)
+
+    for target_tex in all_target_tex:
+        if rewrite_tex_graphicspath(target_tex, dirs["figures"], backup_dir=backup_dir, rewritten_log=log_data["rewritten_files"]):
+            rewritten.append(str(target_tex))
+
+    write_json_atomic(log_path, log_data)
 
     print(
         json.dumps(
             {
-                "dry_run": dry_run,
+                "ok": True,
+                "dry_run": False,
                 "latex_subfolder": latex_sub,
-                "moved_count": len(moves),
+                "moved_count": len(planned_moves),
                 "rewritten_count": len(rewritten),
-                "moves": moves,
+                "moves": planned_moves,
                 "rewritten_tex_files": rewritten,
+                "operation_log": str(log_path),
             },
             ensure_ascii=False,
             indent=2,
@@ -721,46 +1035,85 @@ def handle_tidy_latex(
 
 def handle_reset_stage(
     args: argparse.Namespace,
+    workspace: Path,
     dirs: Dict[str, Path],
     cfg: Dict[str, Any],
     reg_path: Path,
     registry: Dict[str, Any],
+    effective_dry_run: bool,
 ) -> int:
     """Reset one or all stages for a given paper stem so it can be regenerated incrementally."""
     if not args.stem or not args.stage:
-        print(json.dumps({"error": "--stem and --stage are required for --mode reset-stage"}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": "--stem and --stage are required for --mode reset-stage"}, ensure_ascii=False))
         return 2
 
     latex_sub = cfg.get("latex", {}).get("subfolder", "latex")
-    reg_entry = registry.setdefault("papers", {}).setdefault(args.stem, {})
+    existing_entry = registry.get("papers", {}).get(args.stem, {})
     target_stages = ["extract_figures", "translate", "teach"] if args.stage == "all" else [args.stage]
+    category = existing_entry.get("category", "")
 
+    targets_to_delete: List[Path] = []
+    if args.delete_files:
+        if "extract_figures" in target_stages:
+            fig_dir = dirs["figures"] / f"{args.stem}{cfg['figures']['subfolder_suffix']}"
+            if fig_dir.is_dir():
+                targets_to_delete.append(fig_dir)
+        if "translate" in target_stages:
+            t_tex, t_pdf = find_output_pair(dirs["translate"], args.stem, category, latex_sub)
+            for fp in (t_tex, t_pdf):
+                if fp.is_file():
+                    targets_to_delete.append(fp)
+        if "teach" in target_stages:
+            te_tex, te_pdf = find_output_pair(dirs["teach"], args.stem, category, latex_sub)
+            for fp in (te_tex, te_pdf):
+                if fp.is_file():
+                    targets_to_delete.append(fp)
+
+    if effective_dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "hint": "Preview only. Re-run with --execute to delete/backup files and update registry.",
+                    "reset_stem": args.stem,
+                    "reset_stages": target_stages,
+                    "delete_files": bool(args.delete_files),
+                    "planned_deletions": [str(p) for p in targets_to_delete],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    op_log_str: Optional[str] = None
+    deleted: List[str] = []
+    if args.delete_files:
+        _, backup_dir, log_path, log_data = init_operation_log(workspace, cfg, "reset-stage", reg_path, create_files=True)
+        del_backup_root = backup_dir / "deleted"
+        del_backup_root.mkdir(parents=True, exist_ok=True)
+        for idx, target in enumerate(targets_to_delete):
+            is_dir = target.is_dir()
+            backup_dst = del_backup_root / f"{idx}_{target.name}"
+            shutil.move(str(target), str(backup_dst))
+            log_data["deleted_backups"].append(
+                {
+                    "original": str(target),
+                    "backup": str(backup_dst),
+                    "is_dir": is_dir,
+                }
+            )
+            deleted.append(str(target))
+        write_json_atomic(log_path, log_data)
+        op_log_str = str(log_path)
+
+    reg_entry = registry.setdefault("papers", {}).setdefault(args.stem, {})
     existing_reset = set(reg_entry.get("reset_stages", []))
     existing_reset.update(target_stages)
     reg_entry["reset_stages"] = sorted(existing_reset)
     if "extract_figures" in target_stages:
         reg_entry["force_reextract_figures"] = True
-
-    deleted: List[str] = []
-    category = reg_entry.get("category", "")
-    if args.delete_files:
-        if "extract_figures" in target_stages:
-            fig_dir = dirs["figures"] / f"{args.stem}{cfg['figures']['subfolder_suffix']}"
-            if fig_dir.is_dir():
-                shutil.rmtree(fig_dir)
-                deleted.append(str(fig_dir))
-        if "translate" in target_stages:
-            t_tex, t_pdf = find_output_pair(dirs["translate"], args.stem, category, latex_sub)
-            for fp in (t_tex, t_pdf):
-                if fp.is_file():
-                    fp.unlink()
-                    deleted.append(str(fp))
-        if "teach" in target_stages:
-            te_tex, te_pdf = find_output_pair(dirs["teach"], args.stem, category, latex_sub)
-            for fp in (te_tex, te_pdf):
-                if fp.is_file():
-                    fp.unlink()
-                    deleted.append(str(fp))
 
     stages = dict(reg_entry.get("stages", {"extract_figures": False, "translate": False, "teach": False}))
     for st in target_stages:
@@ -773,9 +1126,12 @@ def handle_reset_stage(
     print(
         json.dumps(
             {
+                "ok": True,
+                "dry_run": False,
                 "reset_stem": args.stem,
                 "reset_stages": target_stages,
                 "deleted_files": deleted,
+                "operation_log": op_log_str,
                 "entry": reg_entry,
             },
             ensure_ascii=False,
@@ -792,10 +1148,12 @@ def handle_categorize(
     cfg: Dict[str, Any],
     reg_path: Path,
     registry: Dict[str, Any],
+    effective_dry_run: bool,
+    on_conflict: str,
 ) -> int:
-    """Explicitly organize paper/, translate/, and teach/ PDFs by category while archiving .tex inside latex/ and keeping figures/ flat."""
+    """Organize paper/, translate/, and teach/ PDFs by category while keeping latex/ and figures/ flat."""
     if not args.category_map:
-        print(json.dumps({"error": "--category-map JSON file is required for --mode categorize"}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": "--category-map JSON file is required for --mode categorize"}, ensure_ascii=False))
         return 2
 
     with open(args.category_map, "r", encoding="utf-8-sig") as f:
@@ -819,7 +1177,7 @@ def handle_categorize(
         if target_cat.lower() == latex_sub.lower():
             print(
                 json.dumps(
-                    {"error": f"Category name '{target_cat}' conflicts with reserved LaTeX folder '{latex_sub}'."},
+                    {"ok": False, "error": f"Category name '{target_cat}' conflicts with reserved LaTeX folder '{latex_sub}'."},
                     ensure_ascii=False,
                 )
             )
@@ -837,6 +1195,7 @@ def handle_categorize(
         print(
             json.dumps(
                 {
+                    "ok": False,
                     "error": f"Category count ({len(final_categories)}) exceeds max allowed ({max_cats}). Merge categories first.",
                     "categories": sorted(final_categories),
                 },
@@ -846,66 +1205,244 @@ def handle_categorize(
         )
         return 2
 
-    moves_log: List[Dict[str, str]] = []
-    rewritten_tex: List[str] = []
+    planned_moves: List[Dict[str, str]] = []
+    conflicts: List[Dict[str, str]] = []
+    claimed_keys: Set[str] = set()
+    tex_targets: List[Path] = []
+    trans_latex_dir = dirs["translate"] / latex_sub
+    teach_latex_dir = dirs["teach"] / latex_sub
 
     for item, target_cat in matched_moves:
         old_pdf = Path(item["pdf_path"])
         target_paper_dir = (dirs["paper"] / target_cat) if target_cat else dirs["paper"]
         target_trans_dir = (dirs["translate"] / target_cat) if target_cat else dirs["translate"]
         target_teach_dir = (dirs["teach"] / target_cat) if target_cat else dirs["teach"]
-        trans_latex_dir = dirs["translate"] / latex_sub
-        teach_latex_dir = dirs["teach"] / latex_sub
 
-        # Move PDF in paper/
-        if old_pdf.parent.resolve() != target_paper_dir.resolve():
-            dst_pdf = resolve_collision(target_paper_dir, old_pdf.stem, old_pdf)
-            if not args.dry_run:
-                target_paper_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(old_pdf), str(dst_pdf))
-            moves_log.append({"type": "paper", "from": str(old_pdf), "to": str(dst_pdf)})
+        mv_paper, conf_paper = _plan_move(old_pdf, target_paper_dir, "paper", claimed_keys, on_conflict)
+        if conf_paper:
+            conflicts.append(conf_paper)
+        elif mv_paper:
+            planned_moves.append(mv_paper)
 
-        # Move translate PDF to category dir; ensure .tex stays archived in translate/latex/
         t_tex, t_pdf = find_output_pair(dirs["translate"], item["output_stem"], item["category"], latex_sub)
-        res_t_pdf = move_file_to_dir(t_pdf, target_trans_dir, args.dry_run)
-        if res_t_pdf:
-            moves_log.append({"type": "translate_pdf", "from": str(res_t_pdf[0]), "to": str(res_t_pdf[1])})
-        res_t_tex = move_file_to_dir(t_tex, trans_latex_dir, args.dry_run)
-        if res_t_tex:
-            moves_log.append({"type": "translate_tex", "from": str(res_t_tex[0]), "to": str(res_t_tex[1])})
-        final_t_tex = trans_latex_dir / f"{item['output_stem']}.tex"
-        if not args.dry_run and rewrite_tex_graphicspath(final_t_tex, dirs["figures"]):
-            rewritten_tex.append(str(final_t_tex))
+        mv_t_pdf, conf_t_pdf = _plan_move(t_pdf, target_trans_dir, "translate_pdf", claimed_keys, on_conflict)
+        if conf_t_pdf:
+            conflicts.append(conf_t_pdf)
+        elif mv_t_pdf:
+            planned_moves.append(mv_t_pdf)
 
-        # Move teach PDF to category dir; ensure .tex stays archived in teach/latex/
+        mv_t_tex, conf_t_tex = _plan_move(t_tex, trans_latex_dir, "translate_tex", claimed_keys, on_conflict)
+        if conf_t_tex:
+            conflicts.append(conf_t_tex)
+        elif mv_t_tex:
+            planned_moves.append(mv_t_tex)
+            tex_targets.append(Path(mv_t_tex["to"]))
+        elif t_tex.is_file():
+            tex_targets.append(t_tex)
+
         te_tex, te_pdf = find_output_pair(dirs["teach"], item["output_stem"], item["category"], latex_sub)
-        res_te_pdf = move_file_to_dir(te_pdf, target_teach_dir, args.dry_run)
-        if res_te_pdf:
-            moves_log.append({"type": "teach_pdf", "from": str(res_te_pdf[0]), "to": str(res_te_pdf[1])})
-        res_te_tex = move_file_to_dir(te_tex, teach_latex_dir, args.dry_run)
-        if res_te_tex:
-            moves_log.append({"type": "teach_tex", "from": str(res_te_tex[0]), "to": str(res_te_tex[1])})
-        final_te_tex = teach_latex_dir / f"{item['output_stem']}.tex"
-        if not args.dry_run and rewrite_tex_graphicspath(final_te_tex, dirs["figures"]):
-            rewritten_tex.append(str(final_te_tex))
+        mv_te_pdf, conf_te_pdf = _plan_move(te_pdf, target_teach_dir, "teach_pdf", claimed_keys, on_conflict)
+        if conf_te_pdf:
+            conflicts.append(conf_te_pdf)
+        elif mv_te_pdf:
+            planned_moves.append(mv_te_pdf)
 
-        if not args.dry_run and item["output_stem"] in registry.get("papers", {}):
+        mv_te_tex, conf_te_tex = _plan_move(te_tex, teach_latex_dir, "teach_tex", claimed_keys, on_conflict)
+        if conf_te_tex:
+            conflicts.append(conf_te_tex)
+        elif mv_te_tex:
+            planned_moves.append(mv_te_tex)
+            tex_targets.append(Path(mv_te_tex["to"]))
+        elif te_tex.is_file():
+            tex_targets.append(te_tex)
+
+    if conflicts:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "dry_run": effective_dry_run,
+                    "on_conflict": on_conflict,
+                    "conflicts": conflicts,
+                    "error": "File conflict(s) detected; aborted without modifying files.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    if effective_dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "hint": "Preview only. Re-run with --execute to move files and update registry.",
+                    "categories_used": sorted(final_categories),
+                    "category_count": len(final_categories),
+                    "max_categories": max_cats,
+                    "matched_papers": len(matched_moves),
+                    "moves": planned_moves,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    _, backup_dir, log_path, log_data = init_operation_log(workspace, cfg, "categorize", reg_path, create_files=True)
+    rewritten_tex: List[str] = []
+
+    for mv in planned_moves:
+        src = Path(mv["from"])
+        dst = Path(mv["to"])
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        log_data["moves"].append(mv)
+
+    for tex_file in tex_targets:
+        if rewrite_tex_graphicspath(tex_file, dirs["figures"], backup_dir=backup_dir, rewritten_log=log_data["rewritten_files"]):
+            rewritten_tex.append(str(tex_file))
+
+    for item, target_cat in matched_moves:
+        if item["output_stem"] in registry.get("papers", {}):
             registry["papers"][item["output_stem"]]["category"] = target_cat
             registry["papers"][item["output_stem"]]["updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
 
-    if not args.dry_run:
-        save_registry(reg_path, registry)
+    save_registry(reg_path, registry)
+    write_json_atomic(log_path, log_data)
 
     print(
         json.dumps(
             {
-                "dry_run": args.dry_run,
+                "ok": True,
+                "dry_run": False,
                 "categories_used": sorted(final_categories),
                 "category_count": len(final_categories),
                 "max_categories": max_cats,
                 "matched_papers": len(matched_moves),
-                "moves": moves_log,
+                "moves": planned_moves,
                 "rewritten_tex_files": rewritten_tex,
+                "operation_log": str(log_path),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def handle_rollback(
+    args: argparse.Namespace,
+    reg_path: Path,
+    effective_dry_run: bool,
+) -> int:
+    """Restore moved, rewritten, or deleted files and registry state from an operation log."""
+    if not args.log:
+        print(json.dumps({"ok": False, "error": "--log <operation_log.json> is required for --mode rollback"}, ensure_ascii=False))
+        return 2
+
+    log_file = Path(args.log)
+    if not log_file.is_file():
+        print(json.dumps({"ok": False, "error": f"Operation log not found: {log_file}"}, ensure_ascii=False))
+        return 2
+
+    with open(log_file, "r", encoding="utf-8-sig") as f:
+        log_data = json.load(f)
+
+    errors: List[str] = []
+    planned_actions: List[Dict[str, str]] = []
+
+    for rw in reversed(log_data.get("rewritten_files", [])):
+        backup = rw.get("backup")
+        target = rw.get("path")
+        if not backup or not Path(backup).is_file():
+            errors.append(f"Missing rewrite backup: {backup}")
+        else:
+            planned_actions.append({"action": "restore_rewritten", "from": backup, "to": str(target)})
+
+    for mv in reversed(log_data.get("moves", [])):
+        cur_loc = Path(mv["to"])
+        orig_loc = Path(mv["from"])
+        if not cur_loc.exists():
+            errors.append(f"Cannot reverse move; current path missing: {cur_loc}")
+        elif orig_loc.exists() and _norm_path_key(orig_loc) != _norm_path_key(cur_loc):
+            errors.append(f"Cannot reverse move; original path already occupied: {orig_loc}")
+        else:
+            planned_actions.append({"action": "reverse_move", "from": str(cur_loc), "to": str(orig_loc)})
+
+    for db in reversed(log_data.get("deleted_backups", [])):
+        backup = Path(db["backup"])
+        orig = Path(db["original"])
+        if not backup.exists():
+            errors.append(f"Missing deleted backup: {backup}")
+        elif orig.exists():
+            errors.append(f"Cannot restore deleted item; target already exists: {orig}")
+        else:
+            planned_actions.append({"action": "restore_deleted", "from": str(backup), "to": str(orig)})
+
+    reg_backup = log_data.get("registry_backup")
+    target_reg = Path(log_data.get("registry_path") or reg_path)
+    if reg_backup:
+        if not Path(reg_backup).is_file():
+            errors.append(f"Missing registry backup: {reg_backup}")
+        else:
+            planned_actions.append({"action": "restore_registry", "from": str(reg_backup), "to": str(target_reg)})
+    elif log_data.get("registry_existed") is False and target_reg.is_file():
+        planned_actions.append({"action": "remove_new_registry", "from": str(target_reg), "to": str(target_reg)})
+
+    if errors:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "dry_run": effective_dry_run,
+                    "errors": errors,
+                    "planned_actions": planned_actions,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    if effective_dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "hint": "Preview only. Re-run with --execute to perform rollback.",
+                    "operation_id": log_data.get("operation_id"),
+                    "planned_actions": planned_actions,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    for act in planned_actions:
+        kind = act["action"]
+        src = Path(act["from"])
+        dst = Path(act["to"])
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if kind in {"restore_rewritten", "restore_registry"}:
+            shutil.copy2(str(src), str(dst))
+        elif kind in {"reverse_move", "restore_deleted"}:
+            shutil.move(str(src), str(dst))
+        elif kind == "remove_new_registry":
+            dst.unlink(missing_ok=True)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "dry_run": False,
+                "operation_id": log_data.get("operation_id"),
+                "restored_count": len(planned_actions),
+                "restored_actions": planned_actions,
             },
             ensure_ascii=False,
             indent=2,
@@ -919,21 +1456,36 @@ def main() -> int:
     parser.add_argument("--workspace", default=str(Path.cwd()), help="Path to literature workspace root.")
     parser.add_argument(
         "--mode",
-        choices=["inspect", "apply", "mark-done", "reset-stage", "categorize", "tidy-latex"],
+        choices=["inspect", "apply", "mark-done", "reset-stage", "categorize", "tidy-latex", "rollback"],
         default="inspect",
     )
     parser.add_argument("--rename-map", help="JSON file mapping original filename -> desired title/stem.")
-    parser.add_argument("--auto-rename", action="store_true", help="Rename new PDFs using extracted titles.")
+    parser.add_argument("--auto-rename", action="store_true", help="Rename new PDFs using candidate extracted titles.")
     parser.add_argument("--force-rename-completed", action="store_true", help="Allow renaming completed PDFs.")
     parser.add_argument("--stem", help="Paper output stem for --mode mark-done or --mode reset-stage.")
     parser.add_argument("--pdf-name", help="Optional PDF filename in paper/ if different from <stem>.pdf.")
     parser.add_argument("--title", help="Paper title for --mode mark-done.")
     parser.add_argument("--figures-expected", type=int, default=None, help="Optional figure count (0 if none).")
+    parser.add_argument("--agent", default=None, help="Optional agent identifier recorded in generation manifest.")
+    parser.add_argument("--model", default=None, help="Optional model identifier recorded in generation manifest.")
+    parser.add_argument("--notes", default=None, help="Optional verification notes recorded in generation manifest.")
     parser.add_argument("--stage", choices=["extract_figures", "translate", "teach", "all"], help="Stage for reset-stage.")
-    parser.add_argument("--delete-files", action="store_true", help="Delete files for reset stages when resetting.")
+    parser.add_argument("--delete-files", action="store_true", help="Backup & delete files for reset stages (requires --execute).")
     parser.add_argument("--category-map", help="JSON file mapping stem/filename -> category for --mode categorize.")
     parser.add_argument("--max-categories", type=int, default=None, help="Maximum allowed category folders (default 8).")
-    parser.add_argument("--dry-run", action="store_true", help="Preview --mode categorize or --mode tidy-latex.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files.")
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute file mutations for tidy-latex, categorize, rollback, and reset-stage --delete-files (defaults to dry-run without --execute).",
+    )
+    parser.add_argument(
+        "--on-conflict",
+        choices=["abort", "rename"],
+        default="abort",
+        help="How to handle destination/batch filename collisions in tidy-latex and categorize (default: abort).",
+    )
+    parser.add_argument("--log", default=None, help="Path to operation log JSON file for --mode rollback.")
     parser.add_argument("--registry", default=None, help="Optional registry file path relative to workspace.")
     args = parser.parse_args()
 
@@ -945,108 +1497,171 @@ def main() -> int:
     dirs = ensure_workspace_dirs(workspace, cfg)
     paper_dir = dirs["paper"]
     reg_path = workspace / cfg["registry_file"]
-    registry = load_registry(reg_path)
-
-    if args.mode == "tidy-latex":
-        return handle_tidy_latex(dirs, cfg, dry_run=args.dry_run)
-
-    if args.mode == "reset-stage":
-        return handle_reset_stage(args, dirs, cfg, reg_path, registry)
-
-    if args.mode == "categorize":
-        return handle_categorize(args, workspace, dirs, cfg, reg_path, registry)
-
-    if args.mode == "mark-done":
-        if not args.stem:
-            print(json.dumps({"error": "--stem is required for --mode mark-done"}, ensure_ascii=False))
-            return 2
-        existing = registry.get("papers", {}).get(args.stem, {})
-        pdf_name = args.pdf_name or existing.get("filename") or f"{args.stem}.pdf"
-        pdf_path = find_paper_pdf(paper_dir, pdf_name, existing.get("category", ""))
-        if pdf_path is None:
-            print(json.dumps({"error": f"PDF not found in paper/: {pdf_name}"}, ensure_ascii=False))
-            return 2
-
-        sha = compute_sha256(pdf_path)
-        category = get_pdf_category(pdf_path, paper_dir)
-        cleaned_entry = dict(existing)
-        cleaned_entry.pop("reset_stages", None)
-        cleaned_entry.pop("force_reextract_figures", None)
-        stages_done, _, _ = check_disk_stages(args.stem, dirs, cfg, cleaned_entry, category)
-        if args.figures_expected == 0:
-            stages_done["extract_figures"] = True
-        status = "done" if all(stages_done.values()) else ("partial" if any(stages_done.values()) else "new")
-
-        registry["papers"][args.stem] = {
-            "filename": pdf_path.name,
-            "original_filename": existing.get("original_filename", pdf_path.name),
-            "title": args.title or existing.get("title") or extract_candidate_title(pdf_path)[0],
-            "category": category,
-            "sha256": sha,
-            "status": status,
-            "stages": stages_done,
-            "figures_expected": args.figures_expected if args.figures_expected is not None else existing.get("figures_expected"),
-            "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        }
-        save_registry(reg_path, registry)
-        print(json.dumps({"marked": args.stem, "entry": registry["papers"][args.stem]}, ensure_ascii=False, indent=2))
-        return 0
-
-    summary = scan_workspace(workspace, cfg, force_rename_completed=args.force_rename_completed)
 
     if args.mode == "inspect":
+        summary = scan_workspace(workspace, cfg, force_rename_completed=args.force_rename_completed)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
-    # --mode apply
-    rename_overrides: Dict[str, str] = {}
-    if args.rename_map:
-        with open(args.rename_map, "r", encoding="utf-8-sig") as f:
-            rename_overrides = json.load(f)
+    with WorkspaceLock(reg_path):
+        registry = load_registry(reg_path)
 
-    actions: List[Dict[str, str]] = []
-    for item in summary["pending"] + (summary["completed"] if args.force_rename_completed else []):
-        old_name = item["filename"]
-        old_path = Path(item["pdf_path"])
-        desired_raw = rename_overrides.get(old_name) or rename_overrides.get(item["relative_path"])
-        if desired_raw:
-            target_stem = sanitize_title_to_stem(
-                desired_raw,
-                max_len=cfg["rename"]["max_filename_length"],
-                replace_colon_with=cfg["rename"]["replace_colon_with"],
+        if args.mode == "tidy-latex":
+            effective_dry_run = args.dry_run or (not args.execute)
+            return handle_tidy_latex(workspace, dirs, cfg, reg_path, effective_dry_run, args.on_conflict)
+
+        if args.mode == "reset-stage":
+            effective_dry_run = args.dry_run or (bool(args.delete_files) and not args.execute)
+            return handle_reset_stage(args, workspace, dirs, cfg, reg_path, registry, effective_dry_run)
+
+        if args.mode == "categorize":
+            effective_dry_run = args.dry_run or (not args.execute)
+            return handle_categorize(args, workspace, dirs, cfg, reg_path, registry, effective_dry_run, args.on_conflict)
+
+        if args.mode == "rollback":
+            effective_dry_run = args.dry_run or (not args.execute)
+            return handle_rollback(args, reg_path, effective_dry_run)
+
+        if args.mode == "mark-done":
+            if not args.stem:
+                print(json.dumps({"ok": False, "error": "--stem is required for --mode mark-done"}, ensure_ascii=False))
+                return 2
+            existing = registry.get("papers", {}).get(args.stem, {})
+            pdf_name = args.pdf_name or existing.get("filename") or f"{args.stem}.pdf"
+            pdf_path = find_paper_pdf(paper_dir, pdf_name, existing.get("category", ""))
+            if pdf_path is None:
+                print(json.dumps({"ok": False, "error": f"PDF not found in paper/: {pdf_name}"}, ensure_ascii=False))
+                return 2
+
+            sha = compute_sha256(pdf_path)
+            category = get_pdf_category(pdf_path, paper_dir)
+            cleaned_entry = dict(existing)
+            cleaned_entry.pop("reset_stages", None)
+            cleaned_entry.pop("force_reextract_figures", None)
+            stages_done, _, _ = check_disk_stages(args.stem, dirs, cfg, cleaned_entry, category)
+            if args.figures_expected == 0:
+                stages_done["extract_figures"] = True
+            status = "done" if all(stages_done.values()) else ("partial" if any(stages_done.values()) else "new")
+            skill_version = get_skill_version()
+
+            manifest = build_generation_manifest(
+                workspace=workspace,
+                pdf_path=pdf_path,
+                sha=sha,
+                stem=args.stem,
+                dirs=dirs,
+                cfg=cfg,
+                stages_done=stages_done,
+                skill_version=skill_version,
+                agent=args.agent,
+                model=args.model,
+                notes=args.notes,
             )
-        elif args.auto_rename and item.get("needs_rename"):
-            target_stem = item["candidate_stem"]
-        else:
-            target_stem = item["stem"]
+            manifest_path = workspace / cfg["manifests_dir"] / f"{args.stem}.json"
+            write_json_atomic(manifest_path, manifest)
+            manifest_rel = manifest_path.relative_to(workspace).as_posix()
 
-        if target_stem != item["stem"]:
-            dst_path = resolve_collision(old_path.parent, target_stem, old_path)
-            new_path = safe_rename_pdf(old_path, dst_path)
-            new_stem = new_path.stem
-            fig_dir = dirs["figures"] / f"{new_stem}{cfg['figures']['subfolder_suffix']}"
-            fig_dir.mkdir(parents=True, exist_ok=True)
-            registry["papers"][new_stem] = {
-                "filename": new_path.name,
-                "original_filename": old_name,
-                "title": desired_raw or item.get("extracted_title", new_stem),
-                "category": item["category"],
-                "sha256": item["sha256"],
-                "status": item["status"],
-                "stages": item["stages"],
+            registry["papers"][args.stem] = {
+                "filename": pdf_path.name,
+                "original_filename": existing.get("original_filename", pdf_path.name),
+                "title": args.title or existing.get("title") or extract_candidate_title(
+                    pdf_path, extra_acronyms=cfg["rename"].get("preserve_acronyms")
+                )[0],
+                "category": category,
+                "sha256": sha,
+                "source_sha256": sha,
+                "skill_version": skill_version,
+                "human_review_required": True,
+                "manifest_file": manifest_rel,
+                "status": status,
+                "stages": stages_done,
+                "figures_expected": args.figures_expected if args.figures_expected is not None else existing.get("figures_expected"),
                 "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             }
-            actions.append({"action": "renamed", "from": old_name, "to": new_path.name, "figures_dir": str(fig_dir)})
-        else:
-            fig_dir = dirs["figures"] / f"{item['output_stem']}{cfg['figures']['subfolder_suffix']}"
-            fig_dir.mkdir(parents=True, exist_ok=True)
-            actions.append({"action": "kept", "filename": old_name, "figures_dir": str(fig_dir)})
+            save_registry(reg_path, registry)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "marked": args.stem,
+                        "manifest_file": str(manifest_path),
+                        "entry": registry["papers"][args.stem],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
 
-    save_registry(reg_path, registry)
-    updated = scan_workspace(workspace, cfg, force_rename_completed=False)
-    updated["actions_taken"] = actions
-    print(json.dumps(updated, ensure_ascii=False, indent=2))
-    return 0
+        # --mode apply
+        summary = scan_workspace(workspace, cfg, force_rename_completed=args.force_rename_completed)
+        rename_overrides: Dict[str, str] = {}
+        if args.rename_map:
+            with open(args.rename_map, "r", encoding="utf-8-sig") as f:
+                rename_overrides = json.load(f)
+
+        actions: List[Dict[str, str]] = []
+        op_log_path: Optional[Path] = None
+        op_log_data: Optional[Dict[str, Any]] = None
+
+        for item in summary["pending"] + (summary["completed"] if args.force_rename_completed else []):
+            old_name = item["filename"]
+            old_path = Path(item["pdf_path"])
+            desired_raw = rename_overrides.get(old_name) or rename_overrides.get(item["relative_path"])
+            if desired_raw:
+                target_stem = sanitize_title_to_stem(
+                    desired_raw,
+                    max_len=cfg["rename"]["max_filename_length"],
+                    replace_colon_with=cfg["rename"]["replace_colon_with"],
+                )
+            elif args.auto_rename and item.get("needs_rename"):
+                target_stem = item["candidate_stem"]
+            else:
+                target_stem = item["stem"]
+
+            if target_stem != item["stem"]:
+                dst_path = resolve_collision(old_path.parent, target_stem, old_path)
+                if args.dry_run:
+                    actions.append({"action": "would_rename", "from": old_name, "to": dst_path.name})
+                else:
+                    if op_log_data is None:
+                        _, _, op_log_path, op_log_data = init_operation_log(
+                            workspace, cfg, "apply", reg_path, create_files=True
+                        )
+                    new_path = safe_rename_pdf(old_path, dst_path)
+                    new_stem = new_path.stem
+                    fig_dir = dirs["figures"] / f"{new_stem}{cfg['figures']['subfolder_suffix']}"
+                    fig_dir.mkdir(parents=True, exist_ok=True)
+                    op_log_data["moves"].append(
+                        {"type": "paper_rename", "from": str(old_path), "to": str(new_path)}
+                    )
+                    registry["papers"][new_stem] = {
+                        "filename": new_path.name,
+                        "original_filename": old_name,
+                        "title": desired_raw or item.get("extracted_title", new_stem),
+                        "category": item["category"],
+                        "sha256": item["sha256"],
+                        "status": item["status"],
+                        "stages": item["stages"],
+                        "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                    }
+                    actions.append({"action": "renamed", "from": old_name, "to": new_path.name, "figures_dir": str(fig_dir)})
+            else:
+                fig_dir = dirs["figures"] / f"{item['output_stem']}{cfg['figures']['subfolder_suffix']}"
+                if not args.dry_run:
+                    fig_dir.mkdir(parents=True, exist_ok=True)
+                actions.append({"action": "kept", "filename": old_name, "figures_dir": str(fig_dir)})
+
+        if not args.dry_run:
+            save_registry(reg_path, registry)
+            if op_log_data is not None and op_log_path is not None and op_log_data["moves"]:
+                write_json_atomic(op_log_path, op_log_data)
+        updated = scan_workspace(workspace, cfg, force_rename_completed=False)
+        updated["dry_run"] = bool(args.dry_run)
+        updated["actions_taken"] = actions
+        updated["operation_log"] = str(op_log_path) if (not args.dry_run and op_log_path and op_log_data and op_log_data["moves"]) else None
+        print(json.dumps(updated, ensure_ascii=False, indent=2))
+        return 0
 
 
 if __name__ == "__main__":

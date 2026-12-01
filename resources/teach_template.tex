@@ -58,7 +58,7 @@
   top=8pt, bottom=6pt, left=8pt, right=8pt
 }
 
-\newtcolorbox{deepdivebox}[1][研一深挖：数学与工程细节]{
+\newtcolorbox{deepdivebox}[1][细节深挖：原理、推导与证据链]{
   enhanced, breakable, colback=deepbg, colframe=deepborder,
   boxrule=0.6pt, leftrule=3pt, arc=2pt,
   fonttitle=\bfseries\small, title={#1}, coltitle=white,
@@ -67,7 +67,7 @@
   top=8pt, bottom=6pt, left=8pt, right=8pt
 }
 
-\newtcolorbox{writingbox}[1][科研方法与顶会写作借鉴]{
+\newtcolorbox{writingbox}[1][研究设计与学术写作借鉴]{
   enhanced, breakable, colback=writingbg, colframe=writingborder,
   boxrule=0.6pt, leftrule=3pt, arc=2pt,
   fonttitle=\bfseries\small, title={#1}, coltitle=white,
@@ -78,7 +78,7 @@
 
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\small\color{gray} 《{{SHORT_TITLE}}》研一深度精读与逐段解析讲义}
+\fancyhead[L]{\small\color{gray} 《{{SHORT_TITLE}}》深度精读与逐段解析讲义}
 \fancyhead[R]{\small\color{gray} {{DOMAIN_TOPIC}}}
 \fancyfoot[C]{\small\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
@@ -92,7 +92,7 @@
 \begin{document}
 
 \begin{center}
-    {\LARGE\bfseries 《{{SHORT_TITLE}}》研一深度精读与逐段解析讲义\par}
+    {\LARGE\bfseries 《{{SHORT_TITLE}}》深度精读与逐段解析讲义\par}
     \vspace{6pt}
     {\normalsize\color{gray} 精读对象：\textit{{{TITLE_EN}}}（{{VENUE_OR_ARXIV}}）\par}
     \vspace{6pt}
@@ -111,12 +111,12 @@
 
 % 建议结构：
 % \section{精读前导：30 秒看懂全文与前置知识速补}
-% \section{摘要与第 1 章（引言）逐段精解}
-% \section{第 2 章（相关工作）逐段解析}
-% \section{第 3 章（核心方法）逐段逐公式深挖}
-% \section{第 4 章（实验设计、结果与讨论）逐段解析}
+% \section{摘要与引言逐段精解}
+% \section{背景与相关文献综述逐段解析}
+% \section{核心方法 / 研究设计与理论框架逐小节深挖}
+% \section{实验结果 / 实证分析与讨论逐小节解析}
 % \section{附录逐段解析（如适用）}
-% \section{研一精读复盘：本文局限性与可拓展的科研方向}
+% \section{精读复盘：本文局限性与可拓展的研究方向}
 
 {{TEACH_SECTIONS}}
 

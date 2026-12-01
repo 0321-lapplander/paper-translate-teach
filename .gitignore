@@ -10,3 +10,7 @@ Thumbs.db
 *.fls
 *.fdb_latexmk
 *.synctex.gz
+.venv/
+venv/
+.pytest_cache/
+.vscode/

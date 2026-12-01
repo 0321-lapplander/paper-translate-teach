@@ -14,14 +14,20 @@
     "keep_flat": true
   },
   "registry_file": ".agents/paper_registry.json",
+  "manifests_dir": ".agents/manifests",
+  "operation_logs_dir": ".agents/operation_logs",
+  "backups_dir": ".agents/backups",
   "rename": {
     "enabled": true,
     "rename_completed": false,
     "max_filename_length": 120,
-    "replace_colon_with": " - "
+    "replace_colon_with": " - ",
+    "preserve_acronyms": {}
   },
   "figures": {
     "dpi": 300,
+    "min_dpi": 72,
+    "max_dpi": 600,
     "subfolder_suffix": "_figures",
     "cache_optional_when_done": true
   },
