@@ -1,5 +1,7 @@
 # Paper Translate & Teach
 
+![Paper Translate & Teach 使用指南](resources/skill_workflow_guide.png)
+
 面向视觉识别与人工智能科研工作者的跨平台 Agent Skill：自动将 `paper/` 中的外文学术 PDF 重命名为完整论文原名、以 300 DPI 提取配图至扁平缓存目录、生成严谨学术中文全译文（LaTeX 集中收纳 + PDF）与研一逐小节深度精读讲义（LaTeX 集中收纳 + PDF），并支持增量跳过、按需主题分类整理与跨平台（Antigravity / Claude Code / OpenAI Codex / Cursor）复用。
 
 ## 核心特性
